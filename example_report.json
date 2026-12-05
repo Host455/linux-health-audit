@@ -1,0 +1,33 @@
+{
+  "overall": "critical",
+  "checks": [
+    {
+      "metric": "load_per_cpu",
+      "value": 1.5,
+      "unit": "load/CPU",
+      "status": "warning",
+      "warning_at": 1.0,
+      "critical_at": 2.0,
+      "next_check": "Inspect CPU and I/O demand with uptime, top and vmstat; compare with baseline."
+    },
+    {
+      "metric": "memory_busy_percent",
+      "value": 91.46,
+      "unit": "%",
+      "status": "critical",
+      "warning_at": 80,
+      "critical_at": 90,
+      "next_check": "Review free -h, memory pressure and high-memory processes; compare trends."
+    },
+    {
+      "metric": "filesystem_used_percent",
+      "value": 86.0,
+      "unit": "%",
+      "status": "warning",
+      "warning_at": 80,
+      "critical_at": 90,
+      "next_check": "Inspect df -h and authorized disk-usage summaries; do not remove files without review."
+    }
+  ],
+  "mode": "snapshot"
+}

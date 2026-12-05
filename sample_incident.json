@@ -1,0 +1,8 @@
+{
+  "logical_cpus": 4,
+  "load_1m": 6.0,
+  "memory_total_bytes": 8589934592,
+  "memory_available_bytes": 734003200,
+  "filesystem_total_bytes": 107374182400,
+  "filesystem_used_bytes": 92341796864
+}

@@ -1,0 +1,5 @@
+{
+  "load_per_cpu": {"warning": 1.0, "critical": 2.0},
+  "memory_busy_percent": {"warning": 80, "critical": 90},
+  "filesystem_used_percent": {"warning": 80, "critical": 90}
+}
