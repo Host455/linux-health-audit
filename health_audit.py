@@ -8,9 +8,12 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
 import sys
 from typing import Mapping
+
+
+INODE_METRIC = "filesystem_inode_used_percent"
+INODE_FIELDS = {"filesystem_total_inodes", "filesystem_free_inodes"}
 
 
 @dataclass(frozen=True)
@@ -21,11 +24,14 @@ class Snapshot:
     memory_available_bytes: int
     filesystem_total_bytes: int
     filesystem_used_bytes: int
+    filesystem_total_inodes: int | None = None
+    filesystem_free_inodes: int | None = None
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> "Snapshot":
-        if not isinstance(data, Mapping) or set(data) != {f.name for f in fields(cls)}:
-            raise ValueError("Snapshot must contain exactly the documented metric fields.")
+        names = {f.name for f in fields(cls)}
+        if not isinstance(data, Mapping) or set(data) not in (names, names - INODE_FIELDS):
+            raise ValueError("Snapshot requires the documented metrics and optionally both inode counts.")
         for name in ("logical_cpus", "memory_total_bytes", "filesystem_total_bytes"):
             if type(data[name]) is not int or data[name] < 1:
                 raise ValueError(f"{name} must be a positive integer.")
@@ -35,6 +41,13 @@ class Snapshot:
         ):
             if type(data[name]) is not int or not 0 <= data[name] <= data[total]:
                 raise ValueError(f"{name} must be between zero and its total.")
+        if "filesystem_total_inodes" in data:
+            total_inodes = data["filesystem_total_inodes"]
+            free_inodes = data["filesystem_free_inodes"]
+            if type(total_inodes) is not int or total_inodes <= 0:
+                raise ValueError("filesystem_total_inodes must be a positive integer.")
+            if type(free_inodes) is not int or not 0 <= free_inodes <= total_inodes:
+                raise ValueError("filesystem_free_inodes must be between zero and its total.")
         load = data["load_1m"]
         if type(load) not in (int, float) or not math.isfinite(load) or load < 0:
             raise ValueError("load_1m must be finite and nonnegative.")
@@ -45,19 +58,27 @@ DEFAULT_THRESHOLDS = {
     "load_per_cpu": {"warning": 1.0, "critical": 2.0},
     "memory_busy_percent": {"warning": 80, "critical": 90},
     "filesystem_used_percent": {"warning": 80, "critical": 90},
+    INODE_METRIC: {"warning": 80, "critical": 90},
 }
-UNITS = {"load_per_cpu": "load/CPU", "memory_busy_percent": "%", "filesystem_used_percent": "%"}
+UNITS = {
+    "load_per_cpu": "load/CPU",
+    "memory_busy_percent": "%",
+    "filesystem_used_percent": "%",
+    INODE_METRIC: "%",
+}
 FOLLOW_UP = {
     "load_per_cpu": "Inspect CPU and I/O demand with uptime, top and vmstat; compare with baseline.",
     "memory_busy_percent": "Review free -h, memory pressure and high-memory processes; compare trends.",
     "filesystem_used_percent": "Inspect df -h and authorized disk-usage summaries; do not remove files without review.",
+    INODE_METRIC: "Check df -i on the affected filesystem and investigate small-file growth in approved directories.",
 }
 SEVERITY = {"ok": 0, "warning": 1, "critical": 2}
 
 
 def validate_thresholds(data: Mapping) -> dict:
-    if not isinstance(data, Mapping) or set(data) != set(DEFAULT_THRESHOLDS):
-        raise ValueError("Provide warning and critical thresholds for all three metrics.")
+    metrics = set(DEFAULT_THRESHOLDS)
+    if not isinstance(data, Mapping) or set(data) not in (metrics, metrics - {INODE_METRIC}):
+        raise ValueError("Provide thresholds for the three core metrics; inode thresholds are optional.")
     normalized = {}
     for metric, values in data.items():
         if not isinstance(values, Mapping) or set(values) != {"warning", "critical"}:
@@ -96,27 +117,34 @@ def collect(filesystem: Path) -> Snapshot:
     if not sys.platform.startswith("linux"):
         raise ValueError("Live collection requires Linux; use --snapshot on another OS.")
     memory_total, memory_available = parse_meminfo(Path("/proc/meminfo").read_text(encoding="ascii"))
-    disk = shutil.disk_usage(filesystem)
+    disk = os.statvfs(filesystem)
     cpus = os.cpu_count()
     if cpus is None:
         raise ValueError("Logical CPU count is unavailable.")
-    return Snapshot.from_mapping({
+    data = {
         "logical_cpus": cpus,
         "load_1m": os.getloadavg()[0],
         "memory_total_bytes": memory_total,
         "memory_available_bytes": memory_available,
-        "filesystem_total_bytes": disk.total,
-        "filesystem_used_bytes": disk.used,
-    })
+        "filesystem_total_bytes": disk.f_blocks * disk.f_frsize,
+        "filesystem_used_bytes": (disk.f_blocks - disk.f_bfree) * disk.f_frsize,
+    }
+    if disk.f_files > 0 and 0 <= disk.f_ffree <= disk.f_files:
+        data["filesystem_total_inodes"] = disk.f_files
+        data["filesystem_free_inodes"] = disk.f_ffree
+    return Snapshot.from_mapping(data)
 
 
 def evaluate(snapshot: Snapshot, thresholds: Mapping = DEFAULT_THRESHOLDS) -> dict:
-    thresholds = validate_thresholds(thresholds)
+    thresholds = {**DEFAULT_THRESHOLDS, **validate_thresholds(thresholds)}
     values = {
         "load_per_cpu": snapshot.load_1m / snapshot.logical_cpus,
         "memory_busy_percent": 100 * (snapshot.memory_total_bytes - snapshot.memory_available_bytes) / snapshot.memory_total_bytes,
         "filesystem_used_percent": 100 * snapshot.filesystem_used_bytes / snapshot.filesystem_total_bytes,
     }
+    if snapshot.filesystem_total_inodes is not None and snapshot.filesystem_free_inodes is not None:
+        used_inodes = snapshot.filesystem_total_inodes - snapshot.filesystem_free_inodes
+        values[INODE_METRIC] = 100 * used_inodes / snapshot.filesystem_total_inodes
     checks = []
     for metric, value in values.items():
         limits = thresholds[metric]
@@ -152,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
             json.loads(args.snapshot.read_text(encoding="utf-8"))
         )
         report = evaluate(snapshot, thresholds)
+        if args.collect and snapshot.filesystem_total_inodes is None:
+            report["unavailable_metrics"] = [INODE_METRIC]
     except (OSError, ValueError, OverflowError, TypeError):
         # Never echo source paths, machine identifiers, or raw input in error reports.
         print("Input unavailable or invalid. Check the documented metric schema, thresholds and permissions.", file=sys.stderr)

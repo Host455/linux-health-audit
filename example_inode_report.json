@@ -1,0 +1,42 @@
+{
+  "overall": "critical",
+  "checks": [
+    {
+      "metric": "load_per_cpu",
+      "value": 0.1,
+      "unit": "load/CPU",
+      "status": "ok",
+      "warning_at": 1.0,
+      "critical_at": 2.0,
+      "next_check": "Record trend and baseline."
+    },
+    {
+      "metric": "memory_busy_percent",
+      "value": 25.0,
+      "unit": "%",
+      "status": "ok",
+      "warning_at": 80,
+      "critical_at": 90,
+      "next_check": "Record trend and baseline."
+    },
+    {
+      "metric": "filesystem_used_percent",
+      "value": 12.0,
+      "unit": "%",
+      "status": "ok",
+      "warning_at": 80,
+      "critical_at": 90,
+      "next_check": "Record trend and baseline."
+    },
+    {
+      "metric": "filesystem_inode_used_percent",
+      "value": 99.8,
+      "unit": "%",
+      "status": "critical",
+      "warning_at": 80,
+      "critical_at": 90,
+      "next_check": "Check df -i on the affected filesystem and investigate small-file growth in approved directories."
+    }
+  ],
+  "mode": "snapshot"
+}

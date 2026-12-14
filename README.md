@@ -11,6 +11,7 @@ A small portfolio project for junior Linux/System Administrator, IT Infrastructu
 | Normalized 1-minute load | Load average divided by logical CPU count | 1.0 / 2.0 |
 | Memory busy estimate | (MemTotal - MemAvailable) / MemTotal × 100 | 80% / 90% |
 | Filesystem used | Used bytes / total bytes × 100 | 80% / 90% |
+| Inodes used, when available | (Total inodes − free inodes) / total inodes × 100 | 80% / 90% |
 
 The thresholds are **illustrative lab defaults**, not service-level commitments. Classification uses unrounded values; displayed values are rounded to two decimal places. A high load average is not the same as CPU utilization and may also reflect tasks waiting for I/O. Each finding is a troubleshooting signal, not a confirmed root cause.
 
@@ -48,6 +49,8 @@ python3 health_audit.py --snapshot sample_incident.json --thresholds thresholds.
 
 Live collection uses Python's local load/CPU functions, Linux `/proc/meminfo` and local filesystem usage. No sudo, outbound network request, credentials, service restarts or configuration changes are required. For live collection, keep operational results local; do not commit raw host telemetry or identify production systems.
 
+The collector reads byte and inode counts together with `os.statvfs` on the filesystem containing the selected path. If that filesystem supplies no usable inode counts, `unavailable_metrics` records the missing check. The other checks still run.
+
 ### Exit codes
 
 - **0** — all measured checks are below the warning thresholds.
@@ -56,19 +59,67 @@ Live collection uses Python's local load/CPU functions, Linux `/proc/meminfo` an
 
 ### Snapshot format
 
-See [sample_incident.json](sample_incident.json). A snapshot requires exactly the six documented numeric fields: logical CPU count, 1-minute load, total and available memory bytes, total and used filesystem bytes. The input validator rejects inconsistent sizes, invalid numbers and extra identifier fields. [Threshold configuration](thresholds.example.json) allows the three warning/critical pairs to be adjusted.
+The six fields in [sample_incident.json](sample_incident.json) are required. For inode coverage, include both `filesystem_total_inodes` (a positive integer) and `filesystem_free_inodes` (an integer from zero through the total). The validator rejects incomplete counts, inconsistent sizes and extra fields. Existing snapshots still produce the same three checks. The [threshold example](thresholds.example.json) shows the optional `filesystem_inode_used_percent` limits. An existing three-metric configuration uses the inode defaults when counts are present.
+
+## 20-minute inode pressure lab
+
+On filesystems such as ext4, a large number of small files can consume the inode pool while leaving most data blocks free. A service trying to create a file can then report `No space left on device`. Check the affected path, since a different mount can have different capacity. [Red Hat inode guidance](https://access.redhat.com/solutions/641333) · [Linux `statvfs` reference](https://man7.org/linux/man-pages/man3/statvfs.3.html)
+
+**Compare both resources (5 minutes).** On your authorized Linux VM, run these against the same path. Keep live output local. Displayed percentages can differ from `df` because of rounding and block reservations.
+
+```bash
+df -h /tmp
+df -i /tmp
+python3 health_audit.py --collect --filesystem /tmp
+```
+
+**Reproduce the incident (5 minutes).** From the repository root, load the fictional snapshot and check the exit code.
+
+```bash
+python3 health_audit.py --snapshot sample_inode_pressure.json
+echo "$?"
+```
+
+The [generated example](example_inode_report.json) shows **12% bytes used**, **99.8% inodes used** and overall `critical`. Exit `1` signals that a threshold was reached. The calculation uses total and free inode counters and reports the result alongside the byte metric.
+
+**Verify recovery (10 minutes).** Change the free-inode count in a temporary copy to simulate an approved cleanup. The only file edited here is a copy of the synthetic input.
+
+```bash
+snapshot=$(mktemp)
+python3 - "$snapshot" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+data = json.loads(Path("sample_inode_pressure.json").read_text(encoding="utf-8"))
+data["filesystem_free_inodes"] = 3000
+Path(sys.argv[1]).write_text(json.dumps(data), encoding="utf-8")
+PY
+python3 health_audit.py --snapshot "$snapshot"
+echo "$?"
+rm -- "$snapshot"
+```
+
+Success is **70% inodes used**, **12% bytes used**, overall `ok` and exit `0`.
+
+**Interview question.** Why can creating a file fail with plenty of free bytes? **Answer.** The filesystem may have no free inodes for new file metadata. I would run `df -h` and `df -i` against the affected path, then investigate which workload is creating many small files before proposing remediation.
+
+**Add your own evidence.** Run the exercise with a different synthetic free-inode count. Record the two percentages and exit code before and after, plus your explanation of which counter drove the alert, in a short Markdown note. Use only synthetic metrics in that note.
 
 ## Validation
 
 - **12 automated tests passed** (5 December 2026): threshold boundaries, invalid data, custom thresholds, memory parsing and CLI behavior.
 - The synthetic CLI report was generated and checked against the expected results.
 - A read-only live-collection smoke check succeeded in an isolated Linux validation environment; its actual host telemetry is not published.
+- On 14 December 2026, the AI-assisted inode update passed **22 tests** in a separate Linux environment with Python 3.12.16. The synthetic incident and recovery were reproduced, including the 12% byte reading in both runs. The original six-field sample was checked against its original JSON output.
 
 ```text
 health_audit.py          Collector, validator, rule engine and CLI
 sample_incident.json     Synthetic lab metrics
 thresholds.example.json  Example configurable thresholds
 example_report.json      Actual program output from the synthetic fixture
+sample_inode_pressure.json  Synthetic low-byte / high-inode incident
+example_inode_report.json   Actual output from the inode fixture
 test_health_audit.py     Automated tests
 ```
 
@@ -76,10 +127,10 @@ test_health_audit.py     Automated tests
 
 1. Check `uptime`, `top` and `vmstat 1 5` to separate sustained CPU demand from I/O wait.
 2. Review `free -h` and memory pressure; compare against normal workload.
-3. Inspect `df -h` and approved disk-usage summaries before planning any cleanup.
+3. Compare `df -h` with `df -i` on the same affected filesystem before planning any cleanup.
 4. Record the baseline, time range and impact. Re-run the audit after an approved remediation.
 
-**Limitations:** A point-in-time host check is not continuous monitoring, a process profiler, a storage-latency measure or a complete incident diagnosis. Containers can expose host-level metrics that differ from cgroup limits.
+**Limitations.** This point-in-time check covers the selected filesystem. An inode reading depends on the counters the filesystem returns. An alert gives a capacity signal for investigation. User quotas, process limits and the directories producing new files need separate checks. Containers can expose host-level metrics that differ from cgroup limits.
 
 **Learning scope:** AI-assisted portfolio code and documentation, prepared for Jils Roy's authorized learning labs. The reports are generated from synthetic input; tests were executed in a separate validation environment. No production experience or independent user-authored implementation is claimed. The next personal learning step is to reproduce, explain and extend the checks on an authorized VM.
 
