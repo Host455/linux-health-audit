@@ -4,6 +4,8 @@
 
 A small portfolio project for junior Linux/System Administrator, IT Infrastructure and NOC roles. It turns a Linux metric snapshot into a structured health report, highlights threshold breaches and suggests the next diagnostic checks without modifying the system.
 
+**Troubleshooting labs** · [Missing events after log rotation](#20-minute-log-rotation-lab) · [Inode pressure](#20-minute-inode-pressure-lab)
+
 ## What it does
 
 | Check | Calculation | Example warning / critical |
@@ -61,6 +63,62 @@ The collector reads byte and inode counts together with `os.statvfs` on the file
 
 The six fields in [sample_incident.json](sample_incident.json) are required. For inode coverage, include both `filesystem_total_inodes` (a positive integer) and `filesystem_free_inodes` (an integer from zero through the total). The validator rejects incomplete counts, inconsistent sizes and extra fields. Existing snapshots still produce the same three checks. The [threshold example](thresholds.example.json) shows the optional `filesystem_inode_used_percent` limits. An existing three-metric configuration uses the inode defaults when counts are present.
 
+## 20-minute log rotation lab
+
+A service reports successful writes, yet its new `app.log` stays empty. Where did the events go? This matters to both Linux support and SOC teams investigating a gap in monitoring.
+
+The [Bash lab](log_rotation_lab.sh) creates a private temporary directory, writes a 4 KiB synthetic file, renames it, creates a replacement, then removes the archive. It uses real Linux file operations and cleans up on exit. Run it on an authorized Linux VM with Bash, procfs, GNU coreutils and grep. It needs no services, system logs or elevated privileges.
+
+### 1. Follow the old writer (5 minutes)
+
+From the repository root, run these commands in an interactive shell.
+
+```bash
+bash log_rotation_lab.sh stale
+echo "$?"
+```
+
+The writer opens its file once on descriptor 3. The script uses `stat -L` on `/proc/self/fd/3` to read that file's size and hard-link count. Bash's `-ef` compares device and inode to tell whether the visible path and writer still refer to the same file.
+
+```text
+stage        path_bytes writer_bytes  links  same_file
+initial            4096         4096      1        yes
+rotated               0         4096      1         no
+unlinked              0         4096      0         no
+after_write           0         4104      0         no
+REVIEW: event-2 is missing from app.log
+```
+
+**Exit 1 is expected.** The paths diverge at rotation, while the old file still has one name. Removing that last name leaves zero links. The open descriptor still accepts `event-2` (eight bytes including the newline).
+
+### 2. Verify recovery (5 minutes)
+
+```bash
+bash log_rotation_lab.sh reopen
+echo "$?"
+python3 -m unittest -v test_log_rotation_lab
+```
+
+This run reopens descriptor 3 on the replacement file before writing. The last row becomes `after_write 8 8 1 yes`. The script checks the actual marker in the visible log. Exit **0** confirms delivery, **1** means the marker is missing, and **2** indicates a usage or lab error.
+
+### 3. Predict the next result (10 minutes)
+
+Shrink the first record to 1 KiB in a disposable copy. Predict both sizes before running it.
+
+```bash
+copy=$(mktemp)
+sed 's/%4095s/%1023s/' log_rotation_lab.sh > "$copy"
+bash "$copy" stale
+bash "$copy" reopen
+rm -- "$copy"
+```
+
+Check for **0 and 1032** bytes in the stale run, then **8 and 8** after reopening. For your own evidence, add `evidence/rotation-observations.md` with your prediction, the two synthetic final rows and one sentence explaining when the paths diverged. Keep machine identifiers and live logs private.
+
+**Interview question.** Why might disk usage stay high after deleting a large log? An open file can retain its storage after its last name disappears. A directory scan can miss that space. On an authorized host, I would check for open unlinked files with `lsof +L1`, identify the owning service and follow its approved log-reopen procedure. Then I would verify new events and recheck space.
+
+**Limits.** These are logical byte sizes. The exercise measures local file delivery only. It does not quantify reclaimed disk blocks, test a log shipper or change any running service. [Linux unlink semantics](https://man7.org/linux/man-pages/man2/unlink.2.html) · [Open file descriptors](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html)
+
 ## 20-minute inode pressure lab
 
 On filesystems such as ext4, a large number of small files can consume the inode pool while leaving most data blocks free. A service trying to create a file can then report `No space left on device`. Check the affected path, since a different mount can have different capacity. [Red Hat inode guidance](https://access.redhat.com/solutions/641333) · [Linux `statvfs` reference](https://man7.org/linux/man-pages/man3/statvfs.3.html)
@@ -112,6 +170,7 @@ Success is **70% inodes used**, **12% bytes used**, overall `ok` and exit `0`.
 - The synthetic CLI report was generated and checked against the expected results.
 - A read-only live-collection smoke check succeeded in an isolated Linux validation environment; its actual host telemetry is not published.
 - On 14 December 2026, the AI-assisted inode update passed **22 tests** in a separate Linux environment with Python 3.12.16. The synthetic incident and recovery were reproduced, including the 12% byte reading in both runs. The original six-field sample was checked against its original JSON output.
+- On 17 December 2026, the AI-assisted log rotation lab passed **5 integration tests** alongside **22 existing tests** in a separate Linux environment with Bash 5.2 and Python 3.12. The example output comes from that environment. Jils Roy's independent reproduction is pending.
 
 ```text
 health_audit.py          Collector, validator, rule engine and CLI
@@ -121,6 +180,8 @@ example_report.json      Actual program output from the synthetic fixture
 sample_inode_pressure.json  Synthetic low-byte / high-inode incident
 example_inode_report.json   Actual output from the inode fixture
 test_health_audit.py     Automated tests
+log_rotation_lab.sh      Disposable log writer with stale and reopen modes
+test_log_rotation_lab.py Linux integration tests for rotation and cleanup
 ```
 
 ## What I would investigate next
