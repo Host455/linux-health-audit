@@ -1,0 +1,5 @@
+[
+  {"at_usec": 0,        "cpu.max": "50000 100000", "usage_usec": 10000000, "nr_periods": 800,  "nr_throttled": 42},
+  {"at_usec": 10000000, "cpu.max": "50000 100000", "usage_usec": 12500000, "nr_periods": 900,  "nr_throttled": 62},
+  {"at_usec": 20000000, "cpu.max": "50000 100000", "usage_usec": 15000000, "nr_periods": 1000, "nr_throttled": 62}
+]

@@ -4,7 +4,7 @@
 
 A small portfolio project for junior Linux/System Administrator, IT Infrastructure and NOC roles. It turns a Linux metric snapshot into a structured health report, highlights threshold breaches and suggests the next diagnostic checks without modifying the system.
 
-**Troubleshooting labs** · [Missing events after log rotation](#20-minute-log-rotation-lab) · [Inode pressure](#20-minute-inode-pressure-lab)
+**Troubleshooting labs** · [CPU throttling](#20-minute-cpu-throttling-lab) · [Missing events after log rotation](#20-minute-log-rotation-lab) · [Inode pressure](#20-minute-inode-pressure-lab)
 
 ## What it does
 
@@ -62,6 +62,92 @@ The collector reads byte and inode counts together with `os.statvfs` on the file
 ### Snapshot format
 
 The six fields in [sample_incident.json](sample_incident.json) are required. For inode coverage, include both `filesystem_total_inodes` (a positive integer) and `filesystem_free_inodes` (an integer from zero through the total). The validator rejects incomplete counts, inconsistent sizes and extra fields. Existing snapshots still produce the same three checks. The [threshold example](thresholds.example.json) shows the optional `filesystem_inode_used_percent` limits. An existing three-metric configuration uses the inode defaults when counts are present.
+
+## 20-minute CPU throttling lab
+
+A container responds slowly for ten seconds. Its average CPU use looks the same in the next ten seconds, when requests are fast. How can you check for evidence of CPU throttling during the slowdown?
+
+The [Python tool](cpu_windows.py) compares consecutive readings from one Linux **cgroup v2** control group. Run the synthetic exercise on your authorized lab machine with Python 3.10+ and Bash. No container, network access or admin rights are needed.
+
+### 1. Find the affected window (5 minutes)
+
+From the repository root, run these in an interactive shell. First predict which window will trigger review by comparing `nr_throttled` in the [three synthetic readings](sample_cpu_windows.json).
+
+```bash
+python3 cpu_windows.py --snapshot sample_cpu_windows.json
+echo "$?"
+```
+
+```text
+window  seconds  limit_cpus  avg_cpus  periods  new_throttles  result
+     1   10.000       0.500     0.250      100             20  REVIEW
+     2   10.000       0.500     0.250      100              0  NO_INCREASE
+```
+
+Exit **1** means at least one interval saw new throttling. In window 1, `nr_throttled` rises from 42 to 62. It stays at 62 throughout window 2. An alert based only on the final cumulative count would flag both.
+
+### 2. Explain the numbers and test the quiet interval (8 minutes)
+
+Each row contains a monotonic timestamp in microseconds, the local `cpu.max` value and three cumulative `cpu.stat` counters. The tool subtracts adjacent counters before formatting the table.
+
+| Evidence | Calculation | Interpretation |
+| --- | --- | --- |
+| Local CPU budget | 50,000 / 100,000 = **0.5 CPU** | The group can use 50 ms of CPU time per 100 ms period under this simple quota. |
+| Average use | 2,500,000 / 10,000,000 = **0.25 CPU** | Both windows used 2.5 CPU seconds in 10 seconds of elapsed time. |
+| New throttles | 62 − 42 = **20**, then 62 − 62 = **0** | Short bursts can exhaust a period's budget even when the longer average is low. |
+
+The `periods` column is the change in `nr_periods`. **You cannot infer downtime from these counts.** To investigate impact, compare these intervals with request latency and queue depth.
+
+Replay only the last two readings. Predict the exit code before you run the command.
+
+```bash
+sample=$(mktemp)
+python3 - "$sample" <<'PY'
+import json, sys
+from pathlib import Path
+
+rows = json.loads(Path("sample_cpu_windows.json").read_text(encoding="utf-8"))
+Path(sys.argv[1]).write_text(json.dumps(rows[1:]), encoding="utf-8")
+PY
+python3 cpu_windows.py --snapshot "$sample"
+echo "$?"
+rm -- "$sample"
+```
+
+Check for one row with **0.250** average CPUs, **0** new throttles, `NO_INCREASE` and exit **0**. This result only describes local counter growth. A parent cgroup can still restrict a child.
+
+### 3. Catch a misleading sample (7 minutes)
+
+Simulate a service restart by resetting the final throttle counter in a temporary copy. Decide whether the interval is quiet or the baseline has been lost.
+
+```bash
+sample=$(mktemp)
+sed '/20000000/s/"nr_throttled": 62/"nr_throttled": 0/' sample_cpu_windows.json > "$sample"
+python3 cpu_windows.py --snapshot "$sample"
+echo "$?"
+rm -- "$sample"
+python3 -m unittest -v test_cpu_windows
+```
+
+Check for `Counter decreased`, exit **2** and no partial table. Discard the interval that crosses the reset, collect a fresh pair and run the tests. The original fixture stays unchanged.
+
+**Interview question.** How could a container be CPU-throttled while the host has idle cores?
+
+**Answer.** A cgroup can exhaust its own runtime budget before the next period. I would compare `cpu.max` with changes in `cpu.stat` over the slow interval, check parent limits and correlate the result with latency before recommending a change.
+
+**Add your own evidence.** After running the exercise, add `evidence/cpu-windows.md` with your predicted and observed exit codes, your calculation for window 1 and one sentence explaining why 62 alone is misleading. Use only synthetic values.
+
+### Optional local check and limits
+
+On an authorized Linux VM, point the tool at one readable non-root cgroup v2 directory. Replace the example path with your lab service's directory. Keep live results private.
+
+```bash
+python3 cpu_windows.py --cgroup /sys/fs/cgroup/example.slice/example.service
+```
+
+The reader samples `cpu.max` and `cpu.stat` twice about two seconds apart and uses the measured elapsed time. It makes no changes. A `max` quota means there is no local CPU bandwidth cap. Missing required counters, a changed limit, a detected directory replacement or decreasing counters require a new baseline or an input check (exit **2**).
+
+The exercise assumes ordinary fair-scheduled workloads and a stable group. Reads are separate, so a brief limit change or restart between readings can go undetected. The tool cannot identify a slow request's cause or measure time lost. [Kernel cgroup v2 CPU interface](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files) · [CPU bandwidth and parent limits](https://docs.kernel.org/scheduler/sched-bwc.html#hierarchical-considerations)
 
 ## 20-minute log rotation lab
 
@@ -171,6 +257,7 @@ Success is **70% inodes used**, **12% bytes used**, overall `ok` and exit `0`.
 - A read-only live-collection smoke check succeeded in an isolated Linux validation environment; its actual host telemetry is not published.
 - On 14 December 2026, the AI-assisted inode update passed **22 tests** in a separate Linux environment with Python 3.12.16. The synthetic incident and recovery were reproduced, including the 12% byte reading in both runs. The original six-field sample was checked against its original JSON output.
 - On 17 December 2026, the AI-assisted log rotation lab passed **5 integration tests** alongside **22 existing tests** in a separate Linux environment with Bash 5.2 and Python 3.12. The example output comes from that environment. Jils Roy's independent reproduction is pending.
+- On 19 December 2026, the AI-assisted CPU throttling lab passed **15 new tests** alongside **27 existing tests** in a separate Linux environment with Python 3.12.16. The table above comes from the synthetic replay. Tests used temporary files for the local reader because live cgroup CPU files were unavailable. Jils Roy's independent run is pending.
 
 ```text
 health_audit.py          Collector, validator, rule engine and CLI
@@ -182,6 +269,9 @@ example_inode_report.json   Actual output from the inode fixture
 test_health_audit.py     Automated tests
 log_rotation_lab.sh      Disposable log writer with stale and reopen modes
 test_log_rotation_lab.py Linux integration tests for rotation and cleanup
+cpu_windows.py           Compare cgroup CPU counters over time
+sample_cpu_windows.json  Synthetic burst and quiet windows with equal average use
+test_cpu_windows.py      Counter replay and simulated local reader tests
 ```
 
 ## What I would investigate next
